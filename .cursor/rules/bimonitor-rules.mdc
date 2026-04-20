@@ -1,0 +1,246 @@
+---
+description: Rules for the OpsView/BiMonitor consumer repository (com.navis.bimonitor)
+globs: **/*.java, **/*.groovy, **/*.gradle, **/*.properties, **/*.xml, **/*.sql, **/Dockerfile, **/Jenkinsfile, **/*.yml, **/*.yaml
+alwaysApply: true
+---
+
+# OpsView (BiMonitor) — Repository Rules
+
+> This is the **main BI/OpsView consumer** with the richest domain model. It processes N4 data through
+> a 3-stage transformation pipeline (aux → OM → aggregation) and maintains an operational PostgreSQL mart.
+> It is a multi-module Gradle project (`bimonitor` root + `bimonitor-app` module).
+
+---
+
+## 1. Project Identity
+
+- **Base package:** `com.navis.bimonitor`
+- **Application class:** `com.navis.bimonitor.BimonitorApplication`
+- **Spring app name:** `biopsmon`
+- **Server port:** `8101`
+- **Framework dependency:** `com.navis.framework:bimonitor-framework:1.8`
+- **Gradle group:** `com.navis`
+- **Version:** `externalVersion` in `gradle.properties` (currently `1.6.1`)
+- **Multi-module:** `settings.gradle` includes `bimonitor-app`
+- **Java:** 17, Spring Boot 3.3.3, Gradle 7.5.1
+- **Docker image:** `navisllc/opsview-consumer`
+
+---
+
+## 2. Package Structure
+
+```
+com.navis.bimonitor
+├── config/                          # OpsViewAppConfig, OpsViewHibernateConfig, PurgeConfig
+├── util/                            # Utilities
+├── db/
+│   ├── auxiliary/                    # Aux entities (core N4 staging)
+│   │   ├── cargo/                   # Cargo aux entities (BL, goods, lots, etc.)
+│   │   ├── rail/                    # Rail aux entities (railcars, platforms, train visits)
+│   │   └── stage/                   # Stage-specific aux (MoveUfvStageAuxiliary)
+│   ├── agg/                         # Aggregation data objects
+│   │   └── event/                   # Event data (cargo, rail)
+│   ├── config/                      # Config POJOs (berth, metric, PMPH configs)
+│   ├── om/                          # Operational Model entities
+│   │   ├── cargo/                   # Cargo OM entities
+│   │   └── rail/                    # Rail OM entities
+│   ├── purge/                       # Purge-related entities
+│   └── util/                        # JobConfigDetails, value objects
+├── repository/
+│   ├── auxiliary/                    # Aux repos (core + rail subdirs)
+│   │   ├── rail/
+│   │   └── stage/
+│   ├── om/                          # OM repos (core + cargo + rail)
+│   │   ├── cargo/
+│   │   └── rail/
+│   ├── snapshot/                    # Snapshot repos (rail subdir)
+│   └── util/                        # Date utilities
+├── service/
+│   ├── auxiliary/                   # AuditEntityService subclasses
+│   │   ├── cargo/                   # Cargo aux services
+│   │   ├── rail/                    # Rail aux services
+│   │   └── stage/                   # Stage aggregation services
+│   ├── csv/                         # CSV config load services
+│   ├── interceptor/                 # OmRefreshTimeInterceptor
+│   ├── job/                         # Job services (DwellDays, etc.)
+│   ├── jobconfig/                   # Job config services
+│   ├── purge/                       # Purge services (vessel, yard, truck, rail, etc.)
+│   │   └── rail/
+│   ├── rest/                        # REST upload services
+│   ├── snapshot/                    # Snapshot initialization services
+│   │   └── rail/
+│   └── transformer/                 # **Core transformation pipeline**
+│       ├── aggregate/               # Agg-stage transformers
+│       │   ├── cargo/
+│       │   └── rail/
+│       ├── cargo/                   # 1st-stage cargo transformers
+│       ├── job/                     # Job transformers
+│       ├── rail/                    # 1st-stage rail transformers
+│       └── rest/                    # REST transformers (IRestTransformer)
+```
+
+- DO: Mirror this package hierarchy for new features
+- DO: Place domain-specific code in the matching subdirectory (cargo/, rail/, etc.)
+- DON'T: Create controllers — framework provides `MessageRecieveController`
+- DON'T: Create classes in the root `bimonitor` package (use config/, service/, etc.)
+
+---
+
+## 3. Transformation Pipeline
+
+**1st Stage** (extends `AbstractBiMonitorObject1stStageTransformer<T>`):
+- Receives auxiliary entity events (CREATE/UPDATE/DELETE)
+- `@Transactional(propagation = REQUIRES_NEW)` on `transform()`
+- Pushes aggregation events and triggers 2nd-stage transformers
+
+**2nd Stage** (extends `AbstractBiMonitorObject2ndStageTransformer<G>`):
+- Receives multi-entity OM data from 1st stage
+- Builds/updates/deletes OM entities
+- `@Transactional` on stage methods
+
+**Agg Stage** (extends `AbstractBiMonitorObjectAggStageTransformer<G>`):
+- Processes aggregation data from Kafka agg topics
+- Computes metrics, hourly aggregates, snapshots
+
+- DO: Follow this exact inheritance chain for new transformers
+- DO: One transformer class per domain entity or metric
+- DON'T: Mix stage logic in a single class
+- DON'T: Call repositories directly from 1st-stage — delegate to 2nd-stage
+
+---
+
+## 4. Kafka Topics & Consumers
+
+| Topic Property | Default Value | Consumer Group | Processor Bean |
+|---------------|---------------|----------------|----------------|
+| `n4.snapshot.topic` | `n4_snapshot` | `n4_snapshot_consumer` | `postN4DataToBiTopicProcessor` |
+| `n4.topic` | `n4` | `n4_incremental_consumer` | `postN4DataToBiTopicProcessor` |
+| `bimonitor.kafka.topic` | `bimonitor` | `bimonitor_consumer` | `biMonitorTopicProcessor` |
+| `bimonitor.kafka.agg.topic` | `bimonitor_agg` | `bi_consumer_agg_consumer` | `biMonitorAggTopicProcessor` |
+| `bimonitor.kafka.job.topic` | `bimonitor_job` | `bi_consumer_agg_consumer` | `biMonitorAggTopicProcessor` |
+| `bimonitor.kafka.stage.topic` | `bimonitor_stage` | `bi_consumer_agg_consumer` | `biMonitorAggTopicProcessor` |
+
+- DO: Define all topics via `topic.xml` with Spring property placeholders
+- DON'T: Use `@KafkaListener` — use framework XML topic wiring
+
+---
+
+## 5. Entity Conventions
+
+**Auxiliary entities** (N4 staging):
+- Extend `AuditEntity`, use `@EmbeddedId MultiTenantIdentity`
+- Table prefix: `aux_`
+- One service per entity extending `AuditEntityService<T>`
+
+**OM entities** (operational model):
+- Extend `BaseBiMonitorObject`, implement `Serializable`
+- Custom `@EmbeddedId` per entity (e.g., `OmVslVisitId`)
+- Include `@Version` for optimistic locking
+- Table prefix: `om_`
+
+**Aggregation data objects** (in-memory, pushed to Kafka):
+- Implement `IBiMonitorQueueObject` or `IBiMonitorStageObject`
+- Package: `db/agg/event/`
+
+- DON'T: Use `@GeneratedValue` — keys come from N4
+
+---
+
+## 6. Business Domains
+
+| Domain | Aux Tables | OM Tables | Transformers |
+|--------|-----------|-----------|-------------|
+| **Vessel** | `aux_vsl_*`, `aux_argo_carrier_visit` | `om_vsl_visit`, `om_vsl_berth`, `om_vsl_qc_*` | VesselVisitTransformer, OmVslVisitTransformer, OmVslQc*Transformer |
+| **Yard** | `aux_spatial_bins`, `aux_xps_*` | `om_yard_block*`, `om_yard_che_*` | OmYardBlock*Transformer, OmYardChe*Transformer |
+| **Truck/Gate** | `aux_road_*` | `om_trk_*`, `om_truck_*`, `om_gate_appt` | OmTrk*Transformer, OmRoadTruckVisitStagesTransformer |
+| **Rail** | `aux_rail_*` | `om_train_*` | TrainVisitTransformer, OmTrainCrane*Transformer |
+| **Cargo** | `aux_crg_*`, `aux_inv_goods` | `om_cargo_*`, `om_vsl_cargo_*` | CargoBill*Transformer, CargoVessel15MinTransformer |
+| **Unit/UFV** | `aux_inv_unit*` | `om_unit_visit_snapshot`, `om_ufv_*` | UnitTransformer, OmUnitVisitSnapshotTransformer, OmUfvAggTransformer |
+| **Equipment/CHE** | `aux_xps_che*` | `om_che*`, `om_craneshift` | CheTransformer, OmCheTransformer, OmCraneShiftTransformer |
+
+---
+
+## 7. Feature Flags
+
+Key flags in `application.properties`:
+- `bimonitor.cargo.enabled` — enable/disable cargo processing
+- `bimonitor.xps.ecevent.enabled` — EC event processing
+- `bimonitor.wi.yard.block.plan.enabled` — work instruction yard block plans
+- `aux.snapshot.bulk.insert` — bulk insert mode for snapshots
+- `bimonitor.kafka.seperate.snapshot.topic` — separate snapshot topic
+
+---
+
+## 8. Flyway Migrations
+
+- Location: `bimonitor-app/src/main/resources/db/migration/postgresql/`
+- DDL: `ddl/3.8.0/V3_8_0.{seq}__<description>.sql`
+- DML: `dml/V3_8_0.{seq}__<description>.sql`
+- Weekly DML: `dml-weekly/{monday|saturday|sunday}/3.8.0/V3_8_0.{seq}__<description>.sql`
+- `db.weekday` property controls which weekly DML runs
+
+- DO: Follow `V{major}_{minor}_{patch}.{seq}__<description>.sql` naming
+- DO: Use `snake_case` for all identifiers
+- DON'T: Mix DDL and DML in the same file
+
+---
+
+## 9. Configuration Classes
+
+| Class | Extends | Purpose |
+|-------|---------|---------|
+| `OpsViewHibernateConfig` | `HibernateConfig` | Persistence unit: `bimonitor` |
+| `OpsViewAppConfig` | `AppConfig` | Component scan, transactions, scheduling, retry |
+| `PurgeConfig` | N/A (`@Component`) | Purge schedule properties |
+
+- DO: Use `@EnableRetry` (present on this app, not on others)
+
+---
+
+## 10. Purge Services
+
+Pattern: one purge service per domain area:
+- `VesselVisitPurgeService`, `YardPurgeService`, `TruckVisitPurgeService`, etc.
+- Controlled by `purge.*` properties in `application.properties`
+- Scheduled via `cron.*` properties
+
+---
+
+## 11. CSV-Driven Configuration
+
+Per-tenant CSVs loaded at startup:
+- Work shifts, EC event metrics, berth-terminal mapping, PMPH metrics
+- Block/zone, zone/move kind, max tier, measurement units, scope timezone
+- Located in `{GROUP_ID}` directories under `config/`
+- Services in `service/csv/` and `service/rest/`
+
+---
+
+## 12. Testing
+
+- DO: Use Spock (Groovy) under `bimonitor-app/src/test/groovy/`
+- DO: 158+ test files — mirror main package structure in test tree
+- DO: Use `EntityCreator`, `DataSetup` helpers for test data
+- DO: JSON fixtures under `src/test/resources/` organized by domain
+- DO: `application-test.yml` for test configuration
+- DON'T: Use JUnit directly — extend Spock `Specification`
+
+---
+
+## 13. Application Bootstrap
+
+```java
+@SpringBootApplication
+@ComponentScan(basePackages = "com.navis")
+@EnableAutoConfiguration(exclude = {
+    DataSourceAutoConfiguration.class,
+    DataSourceTransactionManagerAutoConfiguration.class,
+    HibernateJpaAutoConfiguration.class,
+    FlywayAutoConfiguration.class
+})
+@EnableRetry
+```
+
+Sequence: `SpringApplication.run()` → `InitializerService.initialize()` → `JobInitializer.scheduleJob()` → `ConsumerExecutor.execute()`
+
+- DO: Catch `FlywayException` in main → close context + `System.exit(1)`
